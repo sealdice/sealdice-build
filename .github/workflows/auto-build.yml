@@ -10,6 +10,7 @@ on:
 
 env:
   ANDROID_NDK_VERSION: r25c
+  GO_VERSION: "1.27.4"
   COMMIT_ID: "${{ github.sha }}"
   NO_BUILD_PROMPT: "no new commits, no need to build."
   NT_SIGN_URL: ${{ secrets.NT_SIGN_URL }}
@@ -422,25 +423,54 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.7"  # 1.25.8 不兼容 patch 暂时锁定版本
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: sealdice-core/go.sum
 
-      # copy from https://github.com/MetaCubeX/mihomo/blob/dbb002a5ba2e0e79158fd6e3264ac44aedf0bf72/.github/workflows/build.yml#L157-L173
-      # modify from https://github.com/restic/restic/issues/4636#issuecomment-1896455557
-      # this patch file only works on golang1.25.x
-      # that means after golang1.25 release it must be changed
-      # revert:
-      # 693def151adff1af707d82d28f55dba81ceb08e1: "crypto/rand,runtime: switch RtlGenRandom for ProcessPrng"
-      # 7c1157f9544922e96945196b47b95664b1e39108: "net: remove sysSocket fallback for Windows 7"
-      # 48042aa09c2f878c4faa576948b07fe625c4707a: "syscall: remove Windows 7 console handle workaround"
-      # a17d959debdb04cd550016a3501dd09d50cd62e7: "runtime: always use LoadLibraryEx to load system libraries"
-      # 534d6a1a9c81b25bdad1052e736b2f072caa3903: "crypto/rand: prevent Read argument from escaping to heap"
-      # see:https://github.com/XTLS/go-win7/blob/dc94f3421137d9a6327b281dd401c2c489b04cbb/README-zho-hans.md
-      - name: Revert Golang1.25 commit for Windows7/8
+      # Patch Go 1.27.x for Windows 7 / 8.1 / Server 2008 R2 / 2012 R2 compatibility.
+      # Source: https://github.com/XTLS/go-win7/blob/29851253ae4d/go-1-27.diff
+      # Includes:
+      # - go.env: GOTOOLCHAIN=local (prevent auto-downloading an unpatched toolchain)
+      # - cmd/link/internal/ld/pe.go: PeMinimumTargetMajorVersion = 6 (requires rebuilding cmd/link)
+      # - crypto/rand, runtime, internal/syscall/windows: BCryptGenRandom instead of ProcessPrng
+      # - runtime/os_windows.go, syscall/exec_windows.go: legacy Win7 console handle workaround
+      - name: Patch Go for Windows 7/8 Compatibility
         if: ${{ matrix.goos == 'windows' }}
         run: |
-          cd $(go env GOROOT)
-          patch --verbose -p 1 < $GITHUB_WORKSPACE/.github/patch_go/unified-1-25-patch.diff
+          set -euo pipefail
+          export GOTOOLCHAIN=local
+          INSTALLED_GO_VERSION=$(go env GOVERSION)
+          INSTALLED_GO_VERSION=${INSTALLED_GO_VERSION#go}
+          IFS='.' read -r MAJOR MINOR _ <<< "$INSTALLED_GO_VERSION"
+          MAJOR=${MAJOR%%[^0-9]*}
+          MINOR=${MINOR%%[^0-9]*}
+          if [[ -z "$MAJOR" || -z "$MINOR" ]]; then
+            echo "Unable to determine Go major.minor version from '${INSTALLED_GO_VERSION}'" >&2
+            exit 1
+          fi
+          PATCH_FILE="${GITHUB_WORKSPACE}/.github/patch_go/unified-${MAJOR}-${MINOR}-patch.diff"
+          if [[ ! -f "$PATCH_FILE" ]]; then
+            echo "Required Windows 7 Go patch not found: ${PATCH_FILE}" >&2
+            exit 1
+          fi
+          GOROOT=$(go env GOROOT)
+          echo "Applying Go Win7 patch ${PATCH_FILE} to ${GOROOT}"
+          if patch --batch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
+            patch --batch --verbose --directory="$GOROOT" -p1 < "$PATCH_FILE"
+          elif patch --batch --directory="$GOROOT" --dry-run -R -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
+            echo "Go Win7 patch is already applied to ${GOROOT}"
+          else
+            echo "Go Win7 patch failed compatibility check against ${INSTALLED_GO_VERSION} (${GOROOT}):" >&2
+            patch --batch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" || true
+            exit 1
+          fi
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "Rebuilding host cmd/link with PeMinimumTargetMajorVersion=6..."
+          (
+            cd "$GOROOT/src"
+            GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 GOTOOLCHAIN=local go install cmd/link
+          )
+          go version
+          go tool link -V=full
 
       - name: Install Dependencies
         working-directory: ./sealdice-core
@@ -515,12 +545,18 @@ jobs:
           SEAL_SIGN_V3_URL: ${{ secrets.SEAL_SIGN_V3_URL }}
         working-directory: ./sealdice-core
         run: go build -tags musl -o "output/$BINARY_NAME" -trimpath -ldflags "-s -w -linkmode external -extldflags '-static' -X sealdice-core/dice.VERSION_PRERELEASE=-dev -X sealdice-core/dice.VERSION_BUILD_METADATA=+${CUR_TIME}.${COMMIT_ID::7} -X sealdice-core/dice.APP_CHANNEL=dev -X 'sealdice-core/dice.DefaultSignUrl=${NT_SIGN_URL}' -X 'sealdice-core/dice.SealTrustedClientPrivateKey=${SEAL_TRUSTED_PRIVATE_KEY}' -X 'sealdice-core/dice.SealSignClientPrivateKey=${SEAL_SIGN_PRIVATE_KEY}' -X 'sealdice-core/dice.SealSignV3Url=${SEAL_SIGN_V3_URL}'" .
+      - name: Verify Windows 7 PE Compatibility (Pre-UPX)
+        if: matrix.goos == 'windows'
+        run: python3 "${GITHUB_WORKSPACE}/scripts/verify-win7-pe.py" --check-win7-symbols "./sealdice-core/output/${BINARY_NAME}"
       - name: Run UPX
         uses: crazy-max/ghaction-upx@v3
         with:
           version: latest
           files: ./sealdice-core/output/${{ env.BINARY_NAME }}
           args: -9 -fq
+      - name: Verify Windows 7 PE Header (Post-UPX)
+        if: matrix.goos == 'windows'
+        run: python3 "${GITHUB_WORKSPACE}/scripts/verify-win7-pe.py" "./sealdice-core/output/${BINARY_NAME}"
       - name: Upload Core
         uses: actions/upload-artifact@v4
         with:
@@ -547,7 +583,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: sealdice-core/go.sum
       - name: Install dependencies
         working-directory: ./sealdice-core
@@ -620,7 +656,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: sealdice-core/go.sum
       - name: Install dependencies
         working-directory: ./sealdice-core
