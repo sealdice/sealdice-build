@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import struct
 import sys
 from dataclasses import dataclass
@@ -15,10 +16,24 @@ PE32_PLUS_MAGIC = 0x20B
 FORBIDDEN_IMPORT_DLLS = {"bcryptprimitives.dll"}
 FORBIDDEN_IMPORT_FUNCS = {"ProcessPrng"}
 
-FORBIDDEN_BYTE_MARKERS = (
-    ("ASCII bcryptprimitives.dll", b"bcryptprimitives.dll"),
-    ("UTF-16LE bcryptprimitives.dll", "bcryptprimitives.dll".encode("utf-16le")),
-    ("ASCII ProcessPrng", b"ProcessPrng"),
+
+def _utf16le_ascii_pattern(text: str) -> re.Pattern[bytes]:
+    return re.compile(
+        b"".join(re.escape(ch.encode("ascii")) + b"\x00" for ch in text),
+        re.IGNORECASE,
+    )
+
+
+# Match concrete runtime/syscall/DLL markers rather than bare b"ProcessPrng",
+# which false-positives on UI/documentation strings such as "Windows ProcessPrng API".
+FORBIDDEN_BYTE_MARKERS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
+    ("ASCII bcryptprimitives.dll", re.compile(rb"bcryptprimitives\.dll", re.IGNORECASE)),
+    ("UTF-16LE bcryptprimitives.dll", _utf16le_ascii_pattern("bcryptprimitives.dll")),
+    (
+        "Go syscall symbol internal/syscall/windows.ProcessPrng",
+        re.compile(rb"internal/syscall/windows\.ProcessPrng"),
+    ),
+    ("NUL-terminated ProcessPrng", re.compile(rb"ProcessPrng\x00")),
 )
 
 REQUIRED_PATCHED_MARKERS = (
@@ -190,8 +205,8 @@ def verify_binary(
                 errors.append(f"Static PE import table references forbidden symbol: {dll}!{func}")
 
     if check_win7_symbols:
-        for label, needle in FORBIDDEN_BYTE_MARKERS:
-            if needle in data:
+        for label, pattern in FORBIDDEN_BYTE_MARKERS:
+            if pattern.search(data):
                 errors.append(f"Unpatched Go Win8+/Win10+ marker found in binary: {label}")
         for label, needle in REQUIRED_PATCHED_MARKERS:
             if needle not in data:
