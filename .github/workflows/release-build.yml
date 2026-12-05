@@ -42,6 +42,7 @@ concurrency:
 
 env:
   ANDROID_NDK_VERSION: r25c
+  GO_VERSION: "1.27.4"
   COMMIT_ID: "${{ github.sha }}"
   APP_RUNNER_URL: "https://d1.sealdice.com/lagrange/app-runner-std-arm64.tar.gz"
   APP_RUNNER_SHA256: "5df665ac06223eb89c9552263ee3ce790a9e9d1cbd13ca53ec82f890168051c6"
@@ -421,31 +422,52 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25.7'
-      - name: Apply Go Patch
+          go-version: ${{ env.GO_VERSION }}
+      # Patch Go 1.27.x for Windows 7 / 8.1 / Server 2008 R2 / 2012 R2 compatibility.
+      # Source: https://github.com/XTLS/go-win7/blob/29851253ae4d/go-1-27.diff
+      # Includes:
+      # - go.env: GOTOOLCHAIN=local (prevent auto-downloading an unpatched toolchain)
+      # - cmd/link/internal/ld/pe.go: PeMinimumTargetMajorVersion = 6 (requires rebuilding cmd/link)
+      # - crypto/rand, runtime, internal/syscall/windows: BCryptGenRandom instead of ProcessPrng
+      # - runtime/os_windows.go, syscall/exec_windows.go: legacy Win7 console handle workaround
+      - name: Patch Go for Windows 7/8 Compatibility
+        if: matrix.goos == 'windows'
         run: |
-          set -eo pipefail
-          GO_VERSION=$(go env GOVERSION)
-          GO_VERSION=${GO_VERSION#go}
-          IFS='.' read -r MAJOR MINOR _ <<< "$GO_VERSION"
+          set -euo pipefail
+          export GOTOOLCHAIN=local
+          INSTALLED_GO_VERSION=$(go env GOVERSION)
+          INSTALLED_GO_VERSION=${INSTALLED_GO_VERSION#go}
+          IFS='.' read -r MAJOR MINOR _ <<< "$INSTALLED_GO_VERSION"
           MAJOR=${MAJOR%%[^0-9]*}
           MINOR=${MINOR%%[^0-9]*}
           if [[ -z "$MAJOR" || -z "$MINOR" ]]; then
-            echo "Unable to determine Go minor version from ${GO_VERSION}, skipping patch."
-            exit 0
+            echo "Unable to determine Go major.minor version from '${INSTALLED_GO_VERSION}'" >&2
+            exit 1
           fi
           PATCH_FILE="${GITHUB_WORKSPACE}/.github/patch_go/unified-${MAJOR}-${MINOR}-patch.diff"
           if [[ ! -f "$PATCH_FILE" ]]; then
-            echo "No Go patch found for unified-${MAJOR}-${MINOR}, skipping."
-            exit 0
+            echo "Required Windows 7 Go patch not found: ${PATCH_FILE}" >&2
+            exit 1
           fi
           GOROOT=$(go env GOROOT)
-          echo "Applying Go patch ${PATCH_FILE} to ${GOROOT}"
-          if patch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
-            patch --directory="$GOROOT" -p1 < "$PATCH_FILE"
+          echo "Applying Go Win7 patch ${PATCH_FILE} to ${GOROOT}"
+          if patch --batch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
+            patch --batch --verbose --directory="$GOROOT" -p1 < "$PATCH_FILE"
+          elif patch --batch --directory="$GOROOT" --dry-run -R -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
+            echo "Go Win7 patch is already applied to ${GOROOT}"
           else
-            echo "Patch appears already applied or incompatible, skipping."
+            echo "Go Win7 patch failed compatibility check against ${INSTALLED_GO_VERSION} (${GOROOT}):" >&2
+            patch --batch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" || true
+            exit 1
           fi
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "Rebuilding host cmd/link with PeMinimumTargetMajorVersion=6..."
+          (
+            cd "$GOROOT/src"
+            GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 GOTOOLCHAIN=local go install cmd/link
+          )
+          go version
+          go tool link -V=full
       - name: Install Dependencies
         working-directory: ./sealdice-core
         run: |
@@ -489,12 +511,20 @@ jobs:
         working-directory: ./sealdice-core
         run: go build -o "output/$BINARY_NAME" -trimpath -ldflags "-s -w -X sealdice-core/dice.VERSION_MAIN=${PROJECT_VERSION} -X sealdice-core/dice.VERSION_PRERELEASE= -X sealdice-core/dice.VERSION_BUILD_METADATA=+${BUILD_DATE} -X sealdice-core/dice.APP_CHANNEL=stable -X 'sealdice-core/dice.DefaultSignUrl=${NT_SIGN_URL}' -X 'sealdice-core/dice.SealTrustedClientPrivateKey=${SEAL_TRUSTED_PRIVATE_KEY}' -X 'sealdice-core/dice.SealSignClientPrivateKey=${SEAL_SIGN_PRIVATE_KEY}' -X 'sealdice-core/dice.SealSignV3Url=${SEAL_SIGN_V3_URL}'" .
 
+      - name: Verify Windows 7 PE Compatibility (Pre-UPX)
+        if: matrix.goos == 'windows'
+        run: python3 "${GITHUB_WORKSPACE}/scripts/verify-win7-pe.py" --check-win7-symbols "./sealdice-core/output/${BINARY_NAME}"
+
       - name: Run UPX
         uses: crazy-max/ghaction-upx@v3
         with:
           version: latest
           files: ./sealdice-core/output/${{ env.BINARY_NAME }}
           args: -9 -fq
+
+      - name: Verify Windows 7 PE Header (Post-UPX)
+        if: matrix.goos == 'windows'
+        run: python3 "${GITHUB_WORKSPACE}/scripts/verify-win7-pe.py" "./sealdice-core/output/${BINARY_NAME}"
 
       - name: Upload Core
         uses: actions/upload-artifact@v4
@@ -528,31 +558,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25.7'
-      - name: Apply Go Patch
-        run: |
-          set -eo pipefail
-          GO_VERSION=$(go env GOVERSION)
-          GO_VERSION=${GO_VERSION#go}
-          IFS='.' read -r MAJOR MINOR _ <<< "$GO_VERSION"
-          MAJOR=${MAJOR%%[^0-9]*}
-          MINOR=${MINOR%%[^0-9]*}
-          if [[ -z "$MAJOR" || -z "$MINOR" ]]; then
-            echo "Unable to determine Go minor version from ${GO_VERSION}, skipping patch."
-            exit 0
-          fi
-          PATCH_FILE="${GITHUB_WORKSPACE}/.github/patch_go/unified-${MAJOR}-${MINOR}-patch.diff"
-          if [[ ! -f "$PATCH_FILE" ]]; then
-            echo "No Go patch found for unified-${MAJOR}-${MINOR}, skipping."
-            exit 0
-          fi
-          GOROOT=$(go env GOROOT)
-          echo "Applying Go patch ${PATCH_FILE} to ${GOROOT}"
-          if patch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
-            patch --directory="$GOROOT" -p1 < "$PATCH_FILE"
-          else
-            echo "Patch appears already applied or incompatible, skipping."
-          fi
+          go-version: ${{ env.GO_VERSION }}
       - name: Install dependencies
         working-directory: ./sealdice-core
         run: |
@@ -609,31 +615,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25.7'
-      - name: Apply Go Patch
-        run: |
-          set -eo pipefail
-          GO_VERSION=$(go env GOVERSION)
-          GO_VERSION=${GO_VERSION#go}
-          IFS='.' read -r MAJOR MINOR _ <<< "$GO_VERSION"
-          MAJOR=${MAJOR%%[^0-9]*}
-          MINOR=${MINOR%%[^0-9]*}
-          if [[ -z "$MAJOR" || -z "$MINOR" ]]; then
-            echo "Unable to determine Go minor version from ${GO_VERSION}, skipping patch."
-            exit 0
-          fi
-          PATCH_FILE="${GITHUB_WORKSPACE}/.github/patch_go/unified-${MAJOR}-${MINOR}-patch.diff"
-          if [[ ! -f "$PATCH_FILE" ]]; then
-            echo "No Go patch found for unified-${MAJOR}-${MINOR}, skipping."
-            exit 0
-          fi
-          GOROOT=$(go env GOROOT)
-          echo "Applying Go patch ${PATCH_FILE} to ${GOROOT}"
-          if patch --directory="$GOROOT" --dry-run -p1 < "$PATCH_FILE" >/dev/null 2>&1; then
-            patch --directory="$GOROOT" -p1 < "$PATCH_FILE"
-          else
-            echo "Patch appears already applied or incompatible, skipping."
-          fi
+          go-version: ${{ env.GO_VERSION }}
       - name: Install dependencies
         working-directory: ./sealdice-core
         run: |
