@@ -105,6 +105,24 @@ class VerifyWin7PETest(unittest.TestCase):
         self.assertEqual(info.imports, {"kernel32.dll": ["LoadLibraryExW"]})
         self.assertEqual(errors, [])
 
+    def test_accepts_patched_binary_with_prose_process_prng_reference(self) -> None:
+        # Regression test: sealdice-core/utils/random/modes.go embeds UI help text
+        # mentioning "Windows ProcessPrng API", which must not trigger a false positive
+        # when the Go runtime/syscall layers are patched to BCryptGenRandom/bcrypt.dll.
+        ui_text = (
+            "Linux getrandom(2) 内核 CRNG（必要时回退 /dev/urandom）；Windows ProcessPrng API"
+        ).encode("utf-8")
+        payload = b"BCryptGenRandom\x00" + "bcrypt.dll".encode("utf-16le") + ui_text
+        pe = build_synthetic_pe(
+            os_version=(6, 0),
+            subsystem_version=(6, 0),
+            payload=payload,
+            import_dll="KERNEL32.dll",
+            import_func="LoadLibraryExW",
+        )
+        _, errors = verifier.verify_binary(pe, check_win7_symbols=True)
+        self.assertEqual(errors, [])
+
     def test_rejects_win10_pe_header(self) -> None:
         pe = build_synthetic_pe(os_version=(10, 0), subsystem_version=(10, 0))
         _, errors = verifier.verify_binary(pe, check_win7_symbols=False)
@@ -120,7 +138,8 @@ class VerifyWin7PETest(unittest.TestCase):
 
     def test_rejects_unpatched_process_prng_markers(self) -> None:
         payload = (
-            b"ProcessPrng\x00bcryptprimitives.dll\x00"
+            b"internal/syscall/windows.ProcessPrng\x00"
+            b"bcryptprimitives.dll\x00"
             + "bcryptprimitives.dll".encode("utf-16le")
         )
         pe = build_synthetic_pe(os_version=(6, 0), subsystem_version=(6, 0), payload=payload)
@@ -128,8 +147,41 @@ class VerifyWin7PETest(unittest.TestCase):
         joined = "\n".join(errors)
         self.assertIn("ASCII bcryptprimitives.dll", joined)
         self.assertIn("UTF-16LE bcryptprimitives.dll", joined)
-        self.assertIn("ASCII ProcessPrng", joined)
+        self.assertIn("Go syscall symbol internal/syscall/windows.ProcessPrng", joined)
+        self.assertIn("NUL-terminated ProcessPrng", joined)
         self.assertIn("BCryptGenRandom", joined)
+
+    def test_rejects_go_syscall_process_prng_symbol_without_dll_marker(self) -> None:
+        payload = (
+            b"BCryptGenRandom\x00"
+            + "bcrypt.dll".encode("utf-16le")
+            + b"internal/syscall/windows.ProcessPrng!"
+        )
+        pe = build_synthetic_pe(os_version=(6, 0), subsystem_version=(6, 0), payload=payload)
+        _, errors = verifier.verify_binary(pe, check_win7_symbols=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Go syscall symbol internal/syscall/windows.ProcessPrng", errors[0])
+
+    def test_rejects_nul_terminated_process_prng_marker(self) -> None:
+        payload = b"BCryptGenRandom\x00" + "bcrypt.dll".encode("utf-16le") + b"ProcessPrng\x00"
+        pe = build_synthetic_pe(os_version=(6, 0), subsystem_version=(6, 0), payload=payload)
+        _, errors = verifier.verify_binary(pe, check_win7_symbols=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("NUL-terminated ProcessPrng", errors[0])
+
+    def test_rejects_mixed_case_bcryptprimitives_dll_markers(self) -> None:
+        payload = (
+            b"BCryptGenRandom\x00"
+            + "bcrypt.dll".encode("utf-16le")
+            + b"BCryptPrimitives.dll\x00"
+            + "BCRYPTPRIMITIVES.DLL".encode("utf-16le")
+        )
+        pe = build_synthetic_pe(os_version=(6, 0), subsystem_version=(6, 0), payload=payload)
+        _, errors = verifier.verify_binary(pe, check_win7_symbols=True)
+        self.assertEqual(len(errors), 2)
+        joined = "\n".join(errors)
+        self.assertIn("ASCII bcryptprimitives.dll", joined)
+        self.assertIn("UTF-16LE bcryptprimitives.dll", joined)
 
     def test_rejects_forbidden_static_import(self) -> None:
         pe = build_synthetic_pe(
